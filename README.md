@@ -18,7 +18,13 @@ English | [简体中文](README.zh.md) | [npm](https://www.npmjs.com/package/dsh
 
 ## Demo
 
-A screen recording is being re-recorded against a scratch profile. Until it lands, the three steps below describe the flow.
+<img src="https://raw.githubusercontent.com/Sivan757/dsh-plugin-session-fleet/main/docs/screenshots/demo.gif" alt="Demo: ask which sessions are active, then read the compact peer list" width="100%" />
+
+1. **Ask who is working.** One question in an ordinary session.
+2. **Read a compact answer.** The model calls `list_sessions` with a status and a time window, so it looks at the sessions that matter instead of every session on the machine.
+3. **Decide from evidence.** The answer names each peer, its state and when it last moved, and it separates "running now" from "recently active".
+
+The recording runs against a scratch profile with its own session store, so it shows only the two demo conversations it created; the final state is held longer than the transitions.
 
 1. **Ask who is working.** One question in an ordinary session.
 2. **Read a compact answer.** The model calls `list_sessions` with a status and a time window, so it searches eleven rows instead of every session on the machine.
