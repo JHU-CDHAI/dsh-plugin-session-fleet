@@ -1,12 +1,26 @@
 /** Scoped model-facing tools for discovering, reading, creating, and messaging DSH sessions. */
 
-import { SessionSearchIndex } from './search-index.ts'
-import { MAX_MESSAGE_CHARS, SEARCH_SYNC, TRANSCRIPT_LIMITS } from './limits.ts'
 import type { Context } from '@deepseek-ai/cordis'
-import { literalQuery } from './discovery.ts'
-import { TranscriptStore } from './transcript.ts'
-import { INSPECT_OUTPUT_SCHEMA, inspectParameters, inspectSession } from './inspection.ts'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type {} from '@deepseek-ai/dsh-workspace'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import z from '@deepseek-ai/schemastery'
+import { PEER_MESSAGE_SCHEMA, preparePeerMessage, refreshPendingPreviews } from './coordination.ts'
+import { literalQuery } from './discovery.ts'
+import { INSPECT_OUTPUT_SCHEMA, inspectParameters, inspectSession } from './inspection.ts'
+import { MAX_MESSAGE_CHARS, SEARCH_SYNC } from './limits.ts'
+import { POLICY } from './policy.ts'
+import { renderInspect, renderList, renderSearch } from './render.ts'
+import { SessionSearchIndex } from './search-index.ts'
+
+export type { CoordinationRecord } from './coordination.ts'
+
 /**
  * Apply a domain brand to a value the domain already admitted.
  *
@@ -19,19 +33,6 @@ import z from '@deepseek-ai/schemastery'
  * @returns the same string carrying the compile-time brand.
  */
 const asBrand = <T>(value: string): T => value as unknown as T
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { PEER_MESSAGE_SCHEMA, preparePeerMessage } from './coordination.ts'
-import { POLICY } from './policy.ts'
-import { INBOX_OUTPUT_SCHEMA, inboxParameters, manageInbox, pendingRevision, refreshPendingPreviews } from './inbox.ts'
-export type { CoordinationRecord } from './coordination.ts'
-import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import type {} from '@deepseek-ai/dsh-workspace'
-import type {} from '@deepseek-ai/dsh-api-session-controller'
-import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types'
 
 /** Cordis plugin name. */
 export const name = 'tool-session-fleet'
@@ -44,32 +45,37 @@ export interface Config {
   readonly allowCrossWorkspace?: boolean
   /** Expose subagent-owned sessions to list, search, and read. Delivery stays refused. */
   readonly includeSubagents?: boolean
-  /** Upper bound of one list, inspect, inbox, or search page. */
+  /** Upper bound of one list, inspect, or search page. */
   readonly maxListRows?: number
 }
 
 /** Loader schema for the Session Fleet tool plugin. */
 export const Config: z<Config> = z.object({
   allowCrossWorkspace: z.boolean().default(false).description('Allow messaging a session recorded under a different working directory. Off by default.'),
-  includeSubagents: z.boolean().default(false).description('Show subagent sessions in list, inspect, inbox, and search results. Delivery to subagents stays refused.'),
-  maxListRows: z.natural().min(1).max(9_999).default(50).description('Maximum rows one list, inspect, inbox, or search page may return.')
+  includeSubagents: z.boolean().default(false).description('Show subagent sessions in list, inspect, and search results. Delivery to subagents stays refused.'),
+  maxListRows: z.natural().min(1).max(9_999).default(50).description('Maximum rows one list, inspect, or search page may return.')
 })
-
-/** Model-facing collaboration guidance for fleet tools. */
 
 const SESSION_ROW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     sessionId: { type: 'string', required: true },
-    updatedAt: { type: 'string', required: true },
     running: { type: 'boolean', required: true },
-    agentAvailable: { type: 'boolean', required: true },
-    blank: { type: 'boolean', required: true },
-    cwd: { type: 'string' },
+    updatedAt: { type: 'string', required: true },
     title: { type: 'string' },
-    parentSessionId: { type: 'string' },
-    origin: { type: 'string', enum: ['subagent'] }
+    cwd: { type: 'string' }
+  }
+} as const
+
+const LIST_VALUE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    sessions: { type: 'array', required: true, items: SESSION_ROW_SCHEMA },
+    total: { type: 'integer', required: true },
+    hasMore: { type: 'boolean', required: true },
+    nextOffset: { type: 'integer' }
   }
 } as const
 
@@ -78,9 +84,11 @@ const SEARCH_HIT_SCHEMA = {
   additionalProperties: false,
   properties: {
     sessionId: { type: 'string', required: true },
-    updatedAt: { type: 'number', required: true },
+    title: { type: 'string' },
+    cwd: { type: 'string' },
+    updatedAt: { type: 'string', required: true },
     seq: { type: 'integer', required: true },
-    type: { type: 'string', required: true },
+    role: { type: 'string', required: true },
     snippet: { type: 'string', required: true }
   }
 } as const
@@ -94,24 +102,11 @@ const SEARCH_VALUE_SCHEMA = {
   }
 } as const
 
-const LIST_VALUE_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    sessions: { type: 'array', required: true, items: SESSION_ROW_SCHEMA },
-    total: { type: 'integer', required: true },
-    hasMore: { type: 'boolean', required: true },
-    nextOffset: { type: 'integer' },
-    hiddenSubagentSessions: { type: 'integer' }
-  }
-} as const
-
 const CREATE_VALUE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    sessionId: { type: 'string', required: true },
-    agentPreset: { type: 'string' }
+    sessionId: { type: 'string', required: true }
   }
 } as const
 
@@ -120,12 +115,8 @@ const SEND_VALUE_SCHEMA = {
   additionalProperties: false,
   properties: {
     sessionId: { type: 'string', required: true },
-    delivery: { type: 'string', required: true, enum: ['queue', 'steer'] },
-    accepted: { type: 'boolean', required: true, const: true },
     messageId: { type: 'string', required: true },
-    revision: { type: 'string', required: true, description: 'Expected revision for updating or withdrawing this delivery while it remains pending.' },
-    persistence: { type: 'string', required: true, enum: ['acknowledged', 'unknown'] },
-    retrySafe: { type: 'boolean', required: true, const: false },
+    delivery: { type: 'string', required: true, enum: ['queue', 'steer'] },
     warning: { type: 'string' }
   }
 } as const
@@ -140,6 +131,20 @@ function jsonOutput<const S extends ValueSchemaSpec>(
   return {
     schema,
     render: (_args: unknown, value: InferValue<S>) => [{ type: 'text', text: JSON.stringify(value) }]
+  }
+}
+
+/** Declare one structured output schema paired with a compact plain-text renderer. */
+function textOutput<const S extends ValueSchemaSpec>(
+  schema: S,
+  format: (value: InferValue<S>) => string
+): {
+  schema: S
+  render: (args: unknown, value: InferValue<S>) => [{ type: 'text'; text: string }]
+} {
+  return {
+    schema,
+    render: (_args: unknown, value: InferValue<S>) => [{ type: 'text', text: format(value) }]
   }
 }
 
@@ -161,24 +166,11 @@ function errorText(error: unknown): string {
 function fleetRow(summary: SessionSummary): InferValue<typeof SESSION_ROW_SCHEMA> {
   return {
     sessionId: summary.sessionId,
-    updatedAt: new Date(summary.updatedAt).toISOString(),
     running: summary.running,
-    agentAvailable: summary.agentAvailable,
-    blank: summary.blank,
-    ...(typeof summary.projections?.values.title === 'string' ? { title: summary.projections.values.title } : {}),
-    ...(summary.cwd === undefined ? {} : { cwd: summary.cwd }),
-    ...(summary.parentSessionId === undefined ? {} : { parentSessionId: summary.parentSessionId }),
-    ...(summary.origin === undefined ? {} : { origin: summary.origin })
+    updatedAt: new Date(summary.updatedAt).toISOString(),
+    ...(typeof summary.projections?.values.title === 'string' && summary.projections.values.title.length > 0 ? { title: summary.projections.values.title } : {}),
+    ...(summary.cwd === undefined ? {} : { cwd: summary.cwd })
   }
-}
-
-/** Compact relative age for one ISO timestamp. */
-function compactAge(iso: string): string {
-  const ageMs = Math.max(0, Date.now() - new Date(iso).getTime())
-  if (ageMs < 60_000) return Math.round(ageMs / 1000) + 's'
-  if (ageMs < 3_600_000) return Math.round(ageMs / 60_000) + 'm'
-  if (ageMs < 86_400_000) return Math.round(ageMs / 3_600_000) + 'h'
-  return Math.round(ageMs / 86_400_000) + 'd'
 }
 
 /** Parse a bounded recency window like 30s, 5m, 2h, 1d into milliseconds. */
@@ -191,15 +183,13 @@ function parseWithin(value: string): number {
   return Number(digits) * ms
 }
 
-/** Render one compact fleet line: id | state | age | title | cwd-tail. */
-
 /** Whether one value is a positive safe integer within `max`. */
 function positiveInt(value: number | undefined, max: number): boolean {
   return value === undefined || (Number.isSafeInteger(value) && value >= 1 && value <= max)
 }
 
 /** Register the complete Session Fleet tool set in one exact Agent scope. */
-function install(agent: Agent, ctx: Context, config: Required<Config>, transcripts: TranscriptStore): () => void {
+function install(agent: Agent, ctx: Context, config: Required<Config>): () => void {
   const scoped = agent.ctx
   const disposers: Array<() => unknown> = []
   const register = (disposer: () => unknown): void => {
@@ -219,45 +209,19 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
         defineTool({
           name: 'list_sessions',
           description:
-            'List Host-visible DSH sessions with title, status, activity time, and working directory, without starting them. Narrow with query, cwd, status, updated_within or order; view:"compact" renders one line per session. Skip the scan for reads and for files only you write.',
+            'List non-blank Host-visible DSH sessions sorted by recent activity, without starting them. Narrow with query, cwd, status, or updated_within. Skip the scan for reads and for files only you write.',
           parameters: {
             query: {
               type: 'string',
-              description: 'Optional literal title substring, case-insensitive, 1–500 UTF-16 code units. Works without a full-text index. Omit to list all sessions.'
+              description: 'Optional literal title substring, case-insensitive, 1–500 characters. Omit to list all sessions.'
             },
-            limit: { type: 'integer', description: `Maximum rows to return, 1 through ${config.maxListRows}. Defaults to ${Math.min(20, config.maxListRows)}.` },
+            limit: { type: 'integer', description: `Maximum rows to return, 1 through ${config.maxListRows}. Defaults to ${Math.min(10, config.maxListRows)}.` },
             cwd: { type: 'string', description: 'Only sessions whose recorded working directory starts with this absolute path.' },
             status: { type: 'string', description: 'Filter by state: running (executing now) or idle.', enum: ['running', 'idle'] },
             updated_within: { type: 'string', description: 'Only sessions updated within this window, e.g. 30m, 2h, 1d. Units: s, m, h, d.' },
-            order: { type: 'string', description: 'Sort by most recent update (default) or sessionId.', enum: ['updated', 'id'] },
-            view: { type: 'string', description: 'compact renders one pipe-delimited line per session instead of JSON objects.', enum: ['compact'] },
             offset: { type: 'integer', description: 'Zero-based row offset for continuation. Defaults to 0; pass nextOffset from a previous page.' }
           },
-          output: {
-            schema: LIST_VALUE_SCHEMA,
-            render: (args: { view?: string }, value: InferValue<typeof LIST_VALUE_SCHEMA>) => [
-              {
-                type: 'text',
-                text:
-                  args.view === 'compact'
-                    ? 'sessions:\n' +
-                      value.sessions
-                        .map(row =>
-                          [
-                            row.sessionId,
-                            row.running ? 'running' : 'idle',
-                            compactAge(row.updatedAt),
-                            (row.title ?? '').slice(0, 40) + (row.cwd === undefined ? '' : ' …/' + row.cwd.split('/').filter(Boolean).slice(-2).join('/'))
-                          ]
-                            .filter(part => part.length > 0)
-                            .join(' | ')
-                        )
-                        .join('\n') +
-                      (value.hasMore && value.nextOffset !== undefined ? '\nnextOffset: ' + value.nextOffset : '')
-                    : JSON.stringify(value)
-              }
-            ]
-          },
+          output: textOutput(LIST_VALUE_SCHEMA, renderList),
           async execute(args, exec) {
             callingAgent(exec.agent, 'list_sessions')
             if (!positiveInt(args.limit, config.maxListRows)) {
@@ -270,25 +234,23 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
             try {
               const query = args.query === undefined ? undefined : literalQuery(args.query).toLowerCase()
               const withinMs = args.updated_within === undefined ? undefined : parseWithin(args.updated_within)
-              if (args.order !== undefined && args.order !== 'updated' && args.order !== 'id') throw new Error('order must be updated or id')
               const { items } = await ctx.sessionController.list({}, exec.signal)
-              const visible = config.includeSubagents ? items : items.filter(row => row.origin !== 'subagent')
+              const visible = items.filter(row => !row.blank && (config.includeSubagents || row.origin !== 'subagent'))
               const prefix = args.cwd
               const now = Date.now()
               const filtered = visible
                 .filter(row => prefix === undefined || row.cwd?.startsWith(prefix))
                 .filter(row => query === undefined || (typeof row.projections?.values.title === 'string' && row.projections.values.title.toLowerCase().includes(query)))
                 .filter(row => (args.status === undefined || row.running === (args.status === 'running')) && (withinMs === undefined || now - row.updatedAt <= withinMs))
-                .sort((a, b) => (args.order === 'id' ? a.sessionId.localeCompare(b.sessionId) : b.updatedAt - a.updatedAt) || a.sessionId.localeCompare(b.sessionId))
-              const limit = args.limit ?? Math.min(20, config.maxListRows)
+                .sort((a, b) => b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId))
+              const limit = args.limit ?? Math.min(10, config.maxListRows)
               const page = filtered.slice(offset, offset + limit)
               const hasMore = offset + page.length < filtered.length
               return {
                 sessions: page.map(fleetRow),
                 total: filtered.length,
                 hasMore,
-                ...(hasMore ? { nextOffset: offset + page.length } : {}),
-                ...(items.length === visible.length ? {} : { hiddenSubagentSessions: items.length - visible.length })
+                ...(hasMore ? { nextOffset: offset + page.length } : {})
               }
             } catch (error: unknown) {
               throw new Error(errorText(error))
@@ -303,18 +265,22 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
         defineTool({
           name: 'search_sessions',
           description:
-            'Search the durable local session index full text and return matching sessions with snippets, read-only and fast. Answers "where did I discuss X". The index is refreshed by the host between searches, so very recent turns may be missing; use list_sessions for titles and inspect_session for one session.',
+            'Search conversation text and titles across local sessions and return matching sessions with snippets, read-only and fast. Answers "where did I discuss X". Omits tool calls and subagents by default.',
           parameters: {
             query: { type: 'string', required: true, description: 'Words to match; separate terms are combined with AND.' },
-            limit: { type: 'integer', description: 'Sessions to return, 1 through ' + config.maxListRows + '. Defaults to 10.' }
+            cwd: { type: 'string', description: 'Optional absolute working directory prefix to narrow results.' },
+            limit: { type: 'integer', description: 'Sessions to return, 1 through ' + config.maxListRows + '. Defaults to ' + Math.min(10, config.maxListRows) + '.' }
           },
-          output: jsonOutput(SEARCH_VALUE_SCHEMA),
+          output: textOutput(SEARCH_VALUE_SCHEMA, renderSearch),
           async execute(args, exec) {
             callingAgent(exec.agent, 'search_sessions')
+            if (!positiveInt(args.limit, config.maxListRows)) {
+              throw new Error(`limit must be an integer from 1 through ${config.maxListRows}`)
+            }
             const limit = args.limit ?? Math.min(10, config.maxListRows)
             const index = new SessionSearchIndex()
             index.sync(SEARCH_SYNC)
-            return index.search(args.query, { limit })
+            return index.search(args.query, { limit, ...(args.cwd === undefined ? {} : { cwd: args.cwd }), includeSubagents: config.includeSubagents })
           }
         })
       )
@@ -325,30 +291,17 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
         defineTool({
           name: 'inspect_session',
           description:
-            'Inspect one session without starting it: outline, event search, tool calls and failures, or one exact event. Pass mode to choose; search and calls return follow-up arguments.',
+            'Inspect one session without starting it: conversation overview (with logPath for raw logs and any pending peer inbox), message search (query), or full message read with neighboring turns (seq). Omits tool calls and internal events.',
           parameters: inspectParameters(config.maxListRows),
-          output: jsonOutput(INSPECT_OUTPUT_SCHEMA),
+          output: textOutput(INSPECT_OUTPUT_SCHEMA, renderInspect),
           execute(args, exec) {
-            return inspectSession(ctx, callingAgent(exec.agent, 'inspect_session'), config, transcripts, args, exec.signal)
+            callingAgent(exec.agent, 'inspect_session')
+            return inspectSession(ctx, config, args, exec.signal)
           }
         })
       )
     )
 
-    register(
-      scoped.tools.register(
-        defineTool({
-          name: 'manage_session_inbox',
-          description:
-            'List still-pending Fleet peer input; list does not start the Agent. Replace a pending message you sent, or withdraw one you sent or one in your own inbox. Human input and consumed history stay untouched.',
-          parameters: inboxParameters,
-          output: jsonOutput(INBOX_OUTPUT_SCHEMA),
-          async execute(args, exec) {
-            return manageInbox(ctx, callingAgent(exec.agent, 'manage_session_inbox'), config, args, exec.signal)
-          }
-        })
-      )
-    )
     register(
       scoped.tools.register(
         defineTool({
@@ -386,10 +339,7 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
             } catch (error: unknown) {
               throw new Error(errorText(error))
             }
-            return {
-              sessionId: created.sessionId,
-              ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset })
-            }
+            return { sessionId: created.sessionId }
           }
         })
       )
@@ -430,7 +380,7 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
             if ('error' in resolved) throw new Error(errorText(resolved.error))
             const target = resolved.agent
             if (target.id !== args.session_id || target.session.header.id !== target.id || target.id === caller.id)
-              throw new Error('Resolved delivery target identity is invalid; self-delivery is refused')
+              throw new Error('Resolved target session identity does not match the requested session_id')
             if (target.session.header.origin === 'subagent') {
               throw new Error(`session "${target.id}" is a subagent session; fleet delivery is limited to ordinary sessions`)
             }
@@ -456,12 +406,8 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
             }
             return {
               sessionId: target.id,
-              delivery,
-              accepted: true,
               messageId: message.id,
-              revision: pendingRevision(message),
-              persistence: warning === undefined ? ('acknowledged' as const) : ('unknown' as const),
-              retrySafe: false as const,
+              delivery,
               ...(warning === undefined
                 ? {}
                 : { warning: warning + ' The target may already have received this message. Inspect before retrying; repeated sends are not deduplicated.' })
@@ -482,20 +428,10 @@ function install(agent: Agent, ctx: Context, config: Required<Config>, transcrip
 /** Install Session Fleet tools in every live or subsequently published Agent scope. */
 export async function apply(ctx: Context, options: Config): Promise<void> {
   const config = Config(options) as Required<Config>
-  const transcripts = new TranscriptStore(
-    {
-      maxBytes: TRANSCRIPT_LIMITS.maxBytes,
-      maxFiles: TRANSCRIPT_LIMITS.maxFiles,
-      ttlSeconds: TRANSCRIPT_LIMITS.ttlSeconds,
-      chunkChars: TRANSCRIPT_LIMITS.chunkChars
-    },
-    error => ctx.logger.warn('Session Fleet transcript cleanup failed: %s', String(error))
-  )
-  ctx.effect(() => () => transcripts.dispose(), 'tool-session-fleet.transcripts()')
   const installed = new Map<Agent, () => void>()
   const maybeInstall = (agent: Agent): void => {
     if (installed.has(agent)) return
-    installed.set(agent, install(agent, ctx, config, transcripts))
+    installed.set(agent, install(agent, ctx, config))
   }
   for (const agent of ctx.agents.list()) maybeInstall(agent)
   ctx.on('agent/created', ({ agent }) => {

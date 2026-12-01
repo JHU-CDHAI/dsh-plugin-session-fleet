@@ -1,4 +1,5 @@
 /** Structured, correlated peer coordination over native session messages. */
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, freezeMessage, type ContentBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { textPreview } from './text.ts'
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
@@ -8,9 +9,9 @@ const PROPOSAL_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    kind: { type: 'string', required: true, enum: ['propose', 'handoff'] },
+    kind: { type: 'string', required: true, const: 'propose' },
     task: { type: 'string', required: true, description: 'One task and its acceptance goal, 1–500 characters.' },
-    owner: { type: 'string', required: true, description: 'Proposed owner session id. The speaker and owner may differ.' },
+    owner: { type: 'string', description: 'Proposed owner session id (sender or target). Defaults to your session id.' },
     scope: {
       type: 'array',
       required: true,
@@ -19,41 +20,48 @@ const PROPOSAL_SCHEMA = {
     },
     summary: { type: 'string', required: true, description: 'Facts and proposed division of work, 1–2000 characters.' },
     next: { type: 'string', required: true, description: 'One concrete decision requested from the recipient, including a reply checkpoint, 1–1000 characters.' },
-    reply_to: { type: 'string', description: 'Native message id being revised or handed off. Required for handoff.' }
+    reply_to: { type: 'string', description: 'Optional native message id being revised.' }
   }
 } as const
-const REPLY_SCHEMA = {
+
+const ACCEPT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    kind: { type: 'string', required: true, enum: ['accept', 'release'] },
+    kind: { type: 'string', required: true, const: 'accept' },
     reply_to: { type: 'string', required: true, description: 'Exact incoming coordination message id. Task, owner and scope are inherited.' },
     summary: { type: 'string', required: true, description: 'Agreement, conflict facts, progress or result evidence, 1–2000 characters.' }
   }
 } as const
+
 const ACTION_REPLY_SCHEMA = {
-  ...REPLY_SCHEMA,
+  type: 'object',
+  additionalProperties: false,
   properties: {
-    ...REPLY_SCHEMA.properties,
     kind: { type: 'string', required: true, enum: ['block', 'update', 'complete'] },
+    reply_to: { type: 'string', required: true, description: 'Exact incoming coordination message id. Task, owner and scope are inherited.' },
+    summary: { type: 'string', required: true, description: 'Conflict facts, progress or result evidence, 1–2000 characters.' },
     next: { type: 'string', description: 'A concrete new action only when a response is needed.' }
   }
 } as const
+
 export const PEER_MESSAGE_SCHEMA = {
   oneOf: [
     PROPOSAL_SCHEMA,
-    REPLY_SCHEMA,
+    ACCEPT_SCHEMA,
     ACTION_REPLY_SCHEMA,
     { type: 'string', description: 'Plain peer input. For work coordination pass an object with kind, not JSON-encoded text.' }
   ]
 } as const
+
 export type PeerMessageInput = InferValue<typeof PEER_MESSAGE_SCHEMA>
+
 export interface CoordinationRecord {
   protocol: 'session-fleet/1'
   from: SessionId
   to: SessionId
   role: 'agent'
-  kind: 'propose' | 'handoff' | 'accept' | 'block' | 'update' | 'complete' | 'release'
+  kind: 'propose' | 'accept' | 'block' | 'update' | 'complete'
   task: string
   owner: string
   scope: string[]
@@ -87,6 +95,7 @@ function reference(history: readonly SessionEvent[], id: string, target: Session
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
 }
+
 function parse(text: string): unknown {
   try {
     return JSON.parse(text)
@@ -104,7 +113,7 @@ function sentAcceptance(history: readonly SessionEvent[], target: SessionId, pro
   }
   const admitted = (content: readonly ContentBlock[]) => {
     const receipt = record(parse(content.flatMap(block => (block.type === 'text' ? [block.text] : [])).join('')))
-    return receipt?.accepted === true && receipt.sessionId === target && typeof receipt.messageId === 'string'
+    return receipt?.sessionId === target && typeof receipt.messageId === 'string'
   }
   const direct = new Set<string>()
   for (const event of history) {
@@ -115,8 +124,9 @@ function sentAcceptance(history: readonly SessionEvent[], target: SessionId, pro
   }
   return false
 }
+
 function accepted(parent: CoordinationRecord, history: readonly SessionEvent[], target: SessionId, id: string): boolean {
-  return parent.kind === 'accept' || ((parent.kind === 'propose' || parent.kind === 'handoff') && sentAcceptance(history, target, id))
+  return parent.kind === 'accept' || (parent.kind === 'propose' && sentAcceptance(history, target, id))
 }
 
 function coordinate(sender: SessionId, target: SessionId, input: Exclude<PeerMessageInput, string>, history: readonly SessionEvent[]): CoordinationRecord {
@@ -124,63 +134,52 @@ function coordinate(sender: SessionId, target: SessionId, input: Exclude<PeerMes
   const summary = bounded(input.summary, 'summary', 2000)
   const reply_to = input.reply_to === undefined ? undefined : bounded(input.reply_to, 'reply_to', 256)
   const parent = reply_to === undefined ? undefined : reference(history, reply_to, target)
-  if (input.kind === 'propose' || input.kind === 'handoff') {
+  if (input.kind === 'propose') {
     const task = bounded(input.task, 'task', 500)
-    const owner = bounded(input.owner, 'owner', 256)
+    const owner = input.owner === undefined ? sender : bounded(input.owner, 'owner', 256)
     if (input.scope.length === 0 || input.scope.length > 16) throw new Error('scope must contain 1 through 16 resource identities')
     const scope = [...new Set(input.scope.map(value => bounded(value, 'scope entry', 512)))]
     const next = bounded(input.next, 'next', 1000)
-    if (input.kind === 'handoff') {
-      if (owner !== target) throw new Error('handoff owner must be the recipient')
-      if (parent === undefined || reply_to === undefined || parent.owner !== sender || !accepted(parent, history, target, reply_to))
-        throw new Error('handoff requires evidence of acceptance naming the sender as owner')
-      if (task !== parent.task || scope.length !== parent.scope.length || scope.some(value => !parent.scope.includes(value)))
-        throw new Error('handoff must preserve the task and scope; negotiate a new proposal to change them')
-    } else if (owner !== sender && owner !== target) throw new Error('owner must be the sender or target; negotiate with the proposed owner directly')
-    return { ...envelope, kind: input.kind, task, owner, scope, summary, next, ...(reply_to === undefined ? {} : { reply_to }) }
+    if (owner !== sender && owner !== target) throw new Error('owner must be the sender or target; negotiate with the proposed owner directly')
+    return { ...envelope, kind: 'propose', task, owner, scope, summary, next, ...(reply_to === undefined ? {} : { reply_to }) }
   }
   if (parent === undefined || reply_to === undefined) throw new Error('reply_to is required for coordination replies')
-  if (input.kind === 'accept' && parent.kind !== 'propose' && parent.kind !== 'handoff') throw new Error('accept must refer to a proposal or handoff, not another acknowledgement')
-  if ((input.kind === 'complete' || input.kind === 'release') && (parent.owner !== sender || !accepted(parent, history, target, reply_to)))
-    throw new Error('Completion and release require an acceptance naming the sender as owner')
-  if ((input.kind === 'accept' || input.kind === 'release') && 'next' in input && input.next !== undefined)
-    throw new Error('next is not allowed on accept or release; no acknowledgement is needed')
-  const next = 'next' in input ? input.next : undefined
-  return {
-    ...envelope,
-    kind: input.kind,
-    task: parent.task,
-    owner: parent.owner,
-    scope: [...parent.scope],
-    summary,
-    reply_to,
-    ...(next === undefined ? {} : { next: bounded(next, 'next', 1000) })
+  if (input.kind === 'accept' && parent.kind !== 'propose') throw new Error('accept must refer to a proposal, not another acknowledgement')
+  if (input.kind === 'accept') {
+    if ('next' in input && (input as { next?: unknown }).next !== undefined) throw new Error('next is not allowed on accept; no acknowledgement is needed')
   }
+  if (input.kind === 'complete' && (parent.owner !== sender || !accepted(parent, history, target, reply_to)))
+    throw new Error('Completion requires an acceptance naming the sender as owner')
+  const rawNext = 'next' in input ? input.next : undefined
+  const next = rawNext === undefined ? undefined : bounded(rawNext, 'next', 1000)
+  return { ...envelope, kind: input.kind, task: parent.task, owner: parent.owner, scope: [...parent.scope], summary, reply_to, ...(next === undefined ? {} : { next }) }
 }
 
-/** Create a native-identity peer message with an inspectable coordination reference. */
+/** Validate, correlate and frame peer input as one native UserMessage. */
 export function preparePeerMessage(sender: SessionId, target: SessionId, input: PeerMessageInput, maxChars: number, history: readonly SessionEvent[] = []) {
   const coordination = typeof input === 'string' ? undefined : coordinate(sender, target, input, history)
-  const body = typeof input === 'string' ? input : JSON.stringify(coordination)
-  if (body.length > maxChars) throw new Error('message exceeds ' + maxChars + ' characters')
   const message = createUserMessage({
-    content: [{ type: 'text', text: body }],
+    content: [{ type: 'text', text: '' }],
     source: { kind: 'session-fleet', senderSessionId: sender, ...(coordination === undefined ? {} : { coordination }) }
   })
-  return framePeerMessage(message, message.content)
+  const body =
+    typeof input === 'string'
+      ? input
+      : JSON.stringify({
+          ...coordination!,
+          messageId: message.id,
+          ...(coordination!.kind === 'propose' ? { reply: { tool: 'send_to_session', session_id: sender, reply_to: message.id } } : {})
+        })
+  if (body.trim().length === 0 || body.length > maxChars) throw new Error('message must contain 1 through ' + maxChars + ' UTF-16 code units')
+  return framePeerMessage(message, [{ type: 'text', text: body }])
 }
 
-/** Recognize framing owned by this plugin, current or legacy, including queued messages. */
+/** Whether a content block is a Fleet trust-framing header rather than user payload. */
 export function isFleetFrame(block: ContentBlock | undefined): boolean {
-  if (block?.type !== 'text') return false
-  if (isCurrentFleetFrame(block)) return true
-  if (!block.text.includes('through the session-fleet tools.')) return false
-  return (
-    block.text.startsWith('<system-reminder>\nMessage from session "') || (block.text.startsWith('[Fleet ') && block.text.includes('\n<system-reminder>\nMessage from session "'))
-  )
+  return isCurrentFleetFrame(block) || (block?.type === 'text' && block.text.includes('<system-reminder>\nMessage from session "') && block.text.includes('</system-reminder>'))
 }
 
-/** Preserve payload coalesced into the framing block by native pending-message editing. */
+/** Recover the peer payload even when UI editing coalesced the framing header and body into one block. */
 export function peerMessageBody(message: UserMessage): readonly ContentBlock[] {
   const first = message.content[0]
   if (first?.type !== 'text' || !isFleetFrame(first)) return message.content
@@ -197,14 +196,12 @@ export function peerMessageBody(message: UserMessage): readonly ContentBlock[] {
   return [...(payload.length === 0 ? [] : [{ type: 'text' as const, text: payload }]), ...message.content.slice(1)]
 }
 
-/** Read the actual pending payload, including manual UI edits outside the coordination record. */
 function sameRecord(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
   const keys = Object.keys(left).sort()
   if (keys.length !== Object.keys(right).length) return false
   return keys.every(key => JSON.stringify(left[key]) === JSON.stringify(right[key]))
 }
 
-/** The payload may carry transport fields the source record does not store. */
 function payloadMatchesCoordination(body: readonly ContentBlock[], coordination: CoordinationRecord | undefined): boolean {
   if (coordination === undefined) return true
   const first = body[0]
@@ -223,10 +220,7 @@ export function peerMessageSummary(message: UserMessage, max: number) {
   const body = peerMessageBody(message)
   const coordination = message.source.kind === 'session-fleet' ? message.source.coordination : undefined
   const matches = payloadMatchesCoordination(body, coordination)
-  return {
-    ...textPreview(coordination !== undefined && matches ? [{ type: 'text', text: coordination.summary }] : body, max, '\n'),
-    ...(matches ? {} : { bodyEdited: true as const })
-  }
+  return textPreview(coordination !== undefined && matches ? [{ type: 'text', text: coordination.summary }] : body, max, '\n')
 }
 
 /** Render an informative first line while keeping native identity and trust framing. */
@@ -238,7 +232,7 @@ export function isCurrentFleetFrame(block: ContentBlock | undefined): boolean {
 }
 
 function replyRequirement(coordination: { kind: string } | undefined): string {
-  if (coordination?.kind === 'propose' || coordination?.kind === 'handoff') return '\nReply once with send_to_session: accept or block, reply_to = this id.'
+  if (coordination?.kind === 'propose') return '\nReply once with send_to_session: accept or block, reply_to = this id.'
   return ''
 }
 
@@ -262,14 +256,16 @@ export function reframePeerMessage(message: UserMessage) {
   return framePeerMessage(message, peerMessageBody(message))
 }
 
-/** Revise only a pending summary/body; the contract, author and native identity stay fixed. */
-export function revisePeerMessage(message: UserMessage, text: string, maxChars: number) {
-  if (message.source.kind !== 'session-fleet') throw new Error('Only Fleet peer messages can be revised')
-  const coordination = message.source.coordination
-  if (text.trim().length === 0 || text.length > (coordination === undefined ? maxChars : Math.min(2000, maxChars)))
-    throw new Error('Replacement text is empty or exceeds the message bound')
-  const revised = coordination === undefined ? undefined : { ...coordination, summary: text }
-  const body = revised === undefined ? text : JSON.stringify(revised)
-  if (body.length > maxChars) throw new Error('Replacement message exceeds ' + maxChars + ' characters')
-  return framePeerMessage({ ...message, source: { ...message.source, ...(revised === undefined ? {} : { coordination: revised }) } }, [{ type: 'text', text: body }])
+/** Upgrade only this plugin's old preview preface; preserve the native id, source and payload. */
+export function refreshPendingPreviews(agent: Agent): number {
+  if (agent.session.header.origin === 'subagent') return 0
+  let changed = 0
+  for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
+    const first = message.content[0]
+    if (message.source.kind !== 'session-fleet' || !isFleetFrame(first) || isCurrentFleetFrame(first)) continue
+    const current = [...agent.inbox.nextStep, ...agent.inbox.nextTurn].find(item => item.id === message.id)
+    if (current !== message) continue
+    if (agent.inbox.replace(message.id, reframePeerMessage(message))) changed++
+  }
+  return changed
 }

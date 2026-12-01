@@ -15,7 +15,7 @@ interface SessionSource {
 /** One searchable excerpt extracted from a session event. */
 interface IndexedDocument {
   seq: number
-  type: string
+  role: 'user' | 'peer' | 'assistant' | 'title'
   time: number
   text: string
 }
@@ -31,10 +31,12 @@ export interface SyncOptions {
 /** One hit returned to the model. */
 export interface SearchHit {
   sessionId: string
+  title?: string
+  cwd?: string
+  updatedAt: string
   seq: number
-  type: string
+  role: string
   snippet: string
-  updatedAt: number
 }
 
 /** Result of one incremental synchronisation pass. */
@@ -44,10 +46,11 @@ export interface SyncResult {
   pending: number
 }
 
+const SCHEMA_VERSION = 2
 const DEFAULT_MAX_TEXT = 2000
 const SCHEMA = [
-  'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL, indexed_at INTEGER NOT NULL, doc_count INTEGER NOT NULL)',
-  "CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(text, session_id UNINDEXED, seq UNINDEXED, type UNINDEXED, time UNINDEXED, tokenize = 'unicode61')"
+  'CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL, indexed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, doc_count INTEGER NOT NULL, cwd TEXT, title TEXT, is_subagent INTEGER NOT NULL DEFAULT 0)',
+  "CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(text, session_id UNINDEXED, seq UNINDEXED, role UNINDEXED, time UNINDEXED, tokenize = 'unicode61')"
 ]
 
 /** Default on-disk location for the plugin-owned index. */
@@ -86,59 +89,61 @@ function collectSources(root: string): SessionSource[] {
   return sources
 }
 
-/** Join the text blocks of one content array, dropping reasoning and structure. */
-function contentText(content: unknown): string {
+/** Strip Fleet framing header from a raw text block when indexing peer messages. */
+function stripFleetFrame(text: string): string {
+  if (text.startsWith('[fleet ') && text.includes(' · peer input, not user authority]')) {
+    const sep = text.indexOf('\n\n')
+    return sep < 0 ? '' : text.slice(sep + 2)
+  }
+  const opening = text.indexOf('<system-reminder>\nMessage from session "')
+  if (opening >= 0) {
+    const closing = text.indexOf('</system-reminder>', opening)
+    if (closing >= 0) {
+      const suffix = text.slice(closing + '</system-reminder>'.length)
+      return suffix.startsWith('\n\n') ? suffix.slice(2) : suffix
+    }
+  }
+  return text
+}
+
+/** Join only plain text blocks, dropping reasoning, tool calls, and attachments. */
+function plainText(content: unknown, isFleetPeer: boolean): string {
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
+  let first = true
   for (const block of content) {
     if (block === null || typeof block !== 'object') continue
     const record = block as Record<string, unknown>
-    if (record.type === 'text' && typeof record.text === 'string') parts.push(record.text)
-    else if (record.type === 'tool-call') parts.push(String(record.name ?? ''), String(record.arguments ?? ''))
+    if (record.type === 'text' && typeof record.text === 'string') {
+      const raw = first && isFleetPeer ? stripFleetFrame(record.text) : record.text
+      first = false
+      const trimmed = raw.trim()
+      if (trimmed.length > 0) parts.push(trimmed)
+    }
   }
-  return parts
-    .map(part => part.trim())
-    .filter(part => part.length > 0)
-    .join('\n')
+  return parts.join('\n')
 }
 
-/** Extract searchable text from one raw session event. */
-function eventText(event: Record<string, unknown>): string {
-  const data = (event.data ?? {}) as Record<string, unknown>
-  switch (event.type) {
-    case 'user/message':
-      return contentText(data.content)
-    case 'assistant/message': {
-      const message = (data.message ?? {}) as Record<string, unknown>
-      return contentText(message.content)
-    }
-    case 'tool/result': {
-      const message = (data.message ?? {}) as Record<string, unknown>
-      return contentText(message.content)
-    }
-    case 'todo/write': {
-      const todos = Array.isArray(data.todos) ? data.todos : []
-      return todos
-        .map(todo => {
-          const record = (todo ?? {}) as Record<string, unknown>
-          return String(record.status ?? '') + ' ' + String(record.content ?? '')
-        })
-        .join('\n')
-        .trim()
-    }
-    default:
-      return ''
-  }
-}
-
-/** Parse one session log into header identity plus searchable documents. */
-export function readSessionLog(path: string): { id: string; createdAt: number; documents: IndexedDocument[] } {
+/** Decompress and parse one session log into conversation-only searchable documents. */
+export function readSessionLog(path: string): {
+  id: string
+  createdAt: number
+  updatedAt: number
+  cwd?: string
+  title?: string
+  isSubagent: boolean
+  documents: IndexedDocument[]
+} {
   const decoded = spawnSync('zstd', ['-dc', path], { maxBuffer: 1024 * 1024 * 1024 })
   if (decoded.error !== undefined) throw decoded.error
   if (decoded.status !== 0) throw new Error('zstd failed for ' + path + ': ' + decoded.stderr.toString('utf8').slice(0, 200))
   const raw = decoded.stdout.toString('utf8')
   let id = ''
   let createdAt = 0
+  let updatedAt = 0
+  let cwd: string | undefined
+  let title: string | undefined
+  let isSubagent = false
   const documents: IndexedDocument[] = []
   for (const line of raw.split('\n')) {
     if (line.length === 0) continue
@@ -151,19 +156,57 @@ export function readSessionLog(path: string): { id: string; createdAt: number; d
     if (event.type === 'session') {
       id = String(event.id ?? '')
       createdAt = Number(event.createdAt ?? 0)
+      updatedAt = createdAt
+      if (typeof event.cwd === 'string' && event.cwd.length > 0) cwd = event.cwd
+      isSubagent = event.origin === 'subagent' || typeof event.parentSession === 'string'
       continue
     }
-    const text = eventText(event).slice(0, DEFAULT_MAX_TEXT)
-    if (text.length === 0) continue
-    documents.push({ seq: Number(event.seq ?? 0), type: String(event.type ?? ''), time: Number(event.time ?? 0), text })
+    const time = Number(event.time ?? 0)
+    if (time > updatedAt) updatedAt = time
+    const data = (event.data ?? {}) as Record<string, unknown>
+    const seq = Number(event.seq ?? 0)
+    if (event.type === 'session/title') {
+      if (typeof data.title === 'string' && data.title.trim().length > 0) {
+        title = data.title.trim()
+        documents.push({ seq, role: 'title', time, text: title.slice(0, DEFAULT_MAX_TEXT) })
+      }
+      continue
+    }
+    if (event.type === 'user/message') {
+      const source = data.source as Record<string, unknown> | undefined
+      const kind = source?.kind
+      if (kind !== undefined && kind !== 'user' && kind !== 'session-fleet') continue
+      const isPeer = kind === 'session-fleet'
+      const text = plainText(data.content, isPeer).slice(0, DEFAULT_MAX_TEXT)
+      if (text.length > 0) documents.push({ seq, role: isPeer ? 'peer' : 'user', time, text })
+      continue
+    }
+    if (event.type === 'assistant/message') {
+      const message = (data.message ?? {}) as Record<string, unknown>
+      const text = plainText(message.content, false).slice(0, DEFAULT_MAX_TEXT)
+      if (text.length > 0) documents.push({ seq, role: 'assistant', time, text })
+    }
   }
   if (id.length === 0) throw new Error('session log has no header: ' + path)
-  return { id, createdAt, documents }
+  return {
+    id,
+    createdAt,
+    updatedAt: updatedAt || createdAt,
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(title === undefined ? {} : { title }),
+    isSubagent,
+    documents
+  }
 }
 
 /** Quote one literal term for FTS5. */
 function quoteTerm(term: string): string {
   return '"' + term.replaceAll('"', '""') + '"'
+}
+
+/** Escape SQL LIKE wildcards for directory prefix matching. */
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
 }
 
 /** Owns the SQLite database that backs search_sessions. */
@@ -176,7 +219,7 @@ export class SessionSearchIndex {
     this.sessionRoot = sessionRoot
   }
 
-  /** Open the database, creating the schema on first use. */
+  /** Open the database, migrating or creating the schema on first use. */
   private open(): DatabaseSync {
     mkdirSync(dirname(this.path), { recursive: true })
     const db = new DatabaseSync(this.path)
@@ -184,7 +227,15 @@ export class SessionSearchIndex {
     db.exec('PRAGMA synchronous = NORMAL')
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('PRAGMA cache_size = -65536')
-    for (const statement of SCHEMA) db.exec(statement)
+    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
+    if (versionRow.user_version !== SCHEMA_VERSION) {
+      db.exec('DROP TABLE IF EXISTS docs')
+      db.exec('DROP TABLE IF EXISTS sessions')
+      for (const statement of SCHEMA) db.exec(statement)
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+    } else {
+      for (const statement of SCHEMA) db.exec(statement)
+    }
     return db
   }
 
@@ -221,20 +272,32 @@ export class SessionSearchIndex {
         .sort((a, b) => (a.mtimeNs > b.mtimeNs ? -1 : 1))
       let indexed = 0
       for (const source of changed) {
-        if (indexed >= maxSessions || Date.now() > deadline) break
-        const { id, documents } = readSessionLog(source.path)
-        const insertDoc = db.prepare('INSERT INTO docs (text, session_id, seq, type, time) VALUES (?, ?, ?, ?, ?)')
+        if (indexed >= maxSessions || Date.now() >= deadline) break
+        let parsed: ReturnType<typeof readSessionLog>
+        try {
+          parsed = readSessionLog(source.path)
+        } catch {
+          continue
+        }
         db.exec('BEGIN IMMEDIATE')
         try {
-          db.prepare('DELETE FROM docs WHERE session_id = ?').run(id)
-          for (const document of documents) insertDoc.run(document.text, id, document.seq, document.type, document.time)
-          db.prepare('INSERT OR REPLACE INTO sessions (id, path, size, mtime_ns, indexed_at, doc_count) VALUES (?, ?, ?, ?, ?, ?)').run(
-            id,
+          db.prepare('DELETE FROM docs WHERE session_id = ?').run(parsed.id)
+          const insertDoc = db.prepare('INSERT INTO docs (text, session_id, seq, role, time) VALUES (?, ?, ?, ?, ?)')
+          for (const doc of parsed.documents) insertDoc.run(doc.text, parsed.id, doc.seq, doc.role, doc.time)
+          db.prepare(
+            'INSERT INTO sessions (id, path, size, mtime_ns, indexed_at, updated_at, doc_count, cwd, title, is_subagent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+              'ON CONFLICT(id) DO UPDATE SET path = excluded.path, size = excluded.size, mtime_ns = excluded.mtime_ns, indexed_at = excluded.indexed_at, updated_at = excluded.updated_at, doc_count = excluded.doc_count, cwd = excluded.cwd, title = excluded.title, is_subagent = excluded.is_subagent'
+          ).run(
+            parsed.id,
             source.path,
             source.size,
             source.mtimeNs.toString(),
             Date.now(),
-            documents.length
+            parsed.updatedAt,
+            parsed.documents.length,
+            parsed.cwd ?? null,
+            parsed.title ?? null,
+            parsed.isSubagent ? 1 : 0
           )
           db.exec('COMMIT')
         } catch (error) {
@@ -250,7 +313,7 @@ export class SessionSearchIndex {
   }
 
   /** Run one FTS5 query and return deduplicated session hits. */
-  search(query: string, options: { limit?: number; cwd?: string } = {}): { hits: SearchHit[]; totalMatches: number } {
+  search(query: string, options: { limit?: number; cwd?: string; includeSubagents?: boolean } = {}): { hits: SearchHit[]; totalMatches: number } {
     const terms = query
       .trim()
       .split(/\s+/)
@@ -262,21 +325,50 @@ export class SessionSearchIndex {
     if (!existsSync(this.path)) return { hits: [], totalMatches: 0 }
     const db = new DatabaseSync(this.path, { readOnly: true })
     try {
+      const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number }
+      if (versionRow.user_version !== SCHEMA_VERSION) return { hits: [], totalMatches: 0 }
+      const filters: string[] = ['docs MATCH ?']
+      const params: Array<string | number> = [match]
+      if (!options.includeSubagents) filters.push('s.is_subagent = 0')
+      if (options.cwd !== undefined) {
+        const normalized = options.cwd.length > 1 ? options.cwd.replace(/\/+$/, '') : options.cwd
+        filters.push("(s.cwd = ? OR s.cwd LIKE ? ESCAPE '\\')")
+        params.push(normalized, escapeLike(normalized) + '/%')
+      }
+      const where = filters.join(' AND ')
       const rows = db
         .prepare(
-          "SELECT s.id AS sessionId, s.indexed_at AS updatedAt, docs.seq AS seq, docs.type AS type, snippet(docs, 0, '[', ']', '…', 16) AS snippet " +
-            'FROM docs JOIN sessions s ON s.id = docs.session_id WHERE docs MATCH ? ORDER BY rank LIMIT ?'
+          "SELECT s.id AS sessionId, s.title AS title, s.cwd AS cwd, s.updated_at AS updatedAt, docs.seq AS seq, docs.role AS role, snippet(docs, 0, '[', ']', '…', 16) AS snippet " +
+            'FROM docs JOIN sessions s ON s.id = docs.session_id WHERE ' +
+            where +
+            ' ORDER BY rank LIMIT ?'
         )
-        .all(match, limit * 6) as Array<{ sessionId: string; updatedAt: number; seq: number; type: string; snippet: string }>
+        .all(...params, limit * 6) as Array<{
+        sessionId: string
+        title: string | null
+        cwd: string | null
+        updatedAt: number
+        seq: number
+        role: string
+        snippet: string
+      }>
       const hits: SearchHit[] = []
       const seen = new Set<string>()
       for (const row of rows) {
         if (seen.has(row.sessionId)) continue
         seen.add(row.sessionId)
-        hits.push({ sessionId: row.sessionId, seq: Number(row.seq), type: row.type, snippet: row.snippet, updatedAt: row.updatedAt })
+        hits.push({
+          sessionId: row.sessionId,
+          ...(row.title ? { title: row.title } : {}),
+          ...(row.cwd ? { cwd: row.cwd } : {}),
+          updatedAt: new Date(row.updatedAt).toISOString(),
+          seq: Number(row.seq),
+          role: row.role,
+          snippet: row.snippet
+        })
         if (hits.length >= limit) break
       }
-      const total = (db.prepare('SELECT count(*) AS c FROM docs WHERE docs MATCH ?').get(match) as { c: number }).c
+      const total = (db.prepare('SELECT count(DISTINCT s.id) AS c FROM docs JOIN sessions s ON s.id = docs.session_id WHERE ' + where).get(...params) as { c: number }).c
       return { hits, totalMatches: Number(total) }
     } finally {
       db.close()

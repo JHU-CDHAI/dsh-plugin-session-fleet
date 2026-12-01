@@ -43,19 +43,17 @@
 
 ### 发现
 
-`list_sessions` 查找宿主可见的会话，只返回做判断要用的字段：身份、状态、活跃时间、目录、标题。用 `status`（`running`/`idle`）、`updated_within`（`30m`、`2h`、`1d`）、`cwd`、标题 `query` 过滤，或按 `id` 排序。加上 `view: "compact"`，每个会话变成一行竖线分隔文本而不是 JSON 对象，扫对端的成本更低。
+`list_sessions` 列出宿主可见的非空会话（按最近活动排序），只返回做决策需要的紧凑字段：`sessionId`、`running`、`updatedAt`、`title` 与 `cwd`。支持按 `status`（`running`/`idle`）、`updated_within`（`30m`、`2h`、`1d`）、`cwd` 与标题 `query` 过滤。
 
-`search_sessions` 在自持久化索引里搜索会话日志，回答"我在哪儿聊过 X"。索引由插件自己维护和刷新，因此在宿主索引被关闭的默认部署上也能用。最近几轮可能尚未入库；只查标题用 `list_sessions`，读单个会话用 `inspect_session`。
+`search_sessions` 检索本地持久化的对话与标题全文索引，回答"我在哪儿聊过 X"。索引由插件自己维护和刷新，默认过滤工具调用噪音与子代理会话，支持按 `cwd` 缩小范围。
 
 ### 协调
 
-`send_to_session` 经原生收件箱投递对端输入。除纯文本外它也接受结构化对象：`propose`、`accept`、`block`、`update`、`complete`、`handoff`、`release`。提案写明一个任务、一个 owner、1–16 个精确范围，以及它想要回的答复。收据给出投递边界、稳定的消息 ID、版本号，以及持久化是否确认写入。入队不等于同意，重复发送就是一条新消息。
-
-`manage_session_inbox` 不激活目标就能读待处理对端输入；发送方可以改写自己尚未被消费的摘要，双方都能撤回已被覆盖的内容。原生历史和人类输入不受影响。
+`send_to_session` 经原生收件箱投递对端输入。除纯文本外还支持结构化对象：`propose`、`accept`、`block`、`update`、`complete`。提案写明一个任务、可选负责人（默认发送方）、1–16 个精确范围，以及需要对方确认的决定。回执返回 `sessionId`、`messageId`、`delivery` 及可选 `warning`。入队不等于同意，重复发送就是一条新消息。
 
 ### 读对端
 
-`inspect_session` 先返回概览并给出后续调用入口：在单个会话内搜索、读取某条事件及其邻居、或分页列出工具调用与失败。它读的是宿主授权后的事件日志，因此答案里给出的 `seq` 可供复核。
+`inspect_session` 在不激活目标的前提下只读对话消息（用户、对端与助手文本），过滤工具调用与内部事件。默认返回会话概览（含 `firstPrompt`、`recentMessages`、待处理对端消息 `pendingInbox` 以及供深度排障的原始日志路径 `logPath`）；传 `query` 在会话对话内搜索，传 `seq` 读取单条消息全文及其相邻对话轮次。
 
 ### 建对端
 

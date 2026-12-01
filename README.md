@@ -43,19 +43,17 @@ Terminal alternative: `dsh plugin --profile <name> add dsh-plugin-session-fleet`
 
 ### Discovery
 
-`list_sessions` finds Host-visible sessions and returns only what a decision needs: identity, state, activity, directory and title. Filter with `status` (`running`/`idle`), `updated_within` (`30m`, `2h`, `1d`), `cwd`, a title `query`, or sort by `id`. Add `view: "compact"` and each session becomes one pipe-delimited line instead of a JSON object, which keeps a peer scan cheap.
+`list_sessions` finds non-blank Host-visible sessions sorted by recent activity and returns only what a decision needs: `sessionId`, `running`, `updatedAt`, `title`, and `cwd`. Filter with `status` (`running`/`idle`), `updated_within` (`30m`, `2h`, `1d`), `cwd`, or a title `query`.
 
-`search_sessions` searches a durable local index over session logs and answers "where did I discuss X". The plugin owns and refreshes that index, so it works on a default installation where the Host index is disabled. Very recent turns can be missing; use `list_sessions` for titles and `inspect_session` for one session.
+`search_sessions` searches a durable local index over conversation messages and session titles to answer "where did I discuss X". The plugin owns and refreshes that index, omitting tool calls and subagent sessions by default. Optionally narrow by `cwd`.
 
 ### Coordination
 
-`send_to_session` delivers peer input through the native inbox. Besides plain text it accepts a structured object: `propose`, `accept`, `block`, `update`, `complete`, `handoff`, `release`. A proposal names one task, one owner, one to sixteen exact scopes and the decision it wants back. The receipt reports the delivery boundary, a stable message id, a revision, and whether persistence acknowledged the write. Admission is not agreement, and a repeated send is a new message.
-
-`manage_session_inbox` reads pending peer input without starting the target, lets a sender revise its own pending summary, and lets either side withdraw something already covered. Native history and human input stay untouched.
+`send_to_session` delivers peer input through the native inbox. Besides plain text it accepts a structured object: `propose`, `accept`, `block`, `update`, `complete`. A proposal names one task, optional owner (defaults to sender), one to sixteen exact scopes, and the decision it wants back. The receipt reports `sessionId`, `messageId`, `delivery`, and any persistence `warning`. Admission is not agreement, and a repeated send is a new message.
 
 ### Reading a peer
 
-`inspect_session` returns an outline with follow-up calls: search inside one session, read one event with neighbours, or list tool calls and failures with pagination. It reads the Host-authorized event log, so an answer cites `seq` numbers a reviewer can check.
+`inspect_session` reads conversation messages (user, peer, and assistant text) without starting the target, omitting tool calls and internal events. By default it returns a conversation overview with `firstPrompt`, `recentMessages`, any `pendingInbox` peer items, and `logPath` for deep raw-log debugging. Pass `query` to search conversation messages or `seq` to read one message in full with neighboring conversation turns.
 
 ### Creating a peer
 
@@ -63,13 +61,12 @@ Terminal alternative: `dsh plugin --profile <name> add dsh-plugin-session-fleet`
 
 ## Everyday use
 
-| You want to                                  | Ask for                                                                                     |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Know who else is editing this checkout       | "which sessions are running in this repo right now?"                                        |
-| Avoid overwriting a peer's staged work       | "check whether another session is about to commit to the same index, then propose an order" |
-| See what a peer already tried                | "what did that session change, and which calls failed?"                                     |
-| Hand a review to a fresh conversation        | "open a session for this review and send it the scope"                                      |
-| Recover a queued message you sent by mistake | "withdraw that pending message and resend it with the right scope"                          |
+| You want to                            | Ask for                                                                                     |
+| -------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Know who else is editing this checkout | "which sessions are running in this repo right now?"                                        |
+| Avoid overwriting a peer's staged work | "check whether another session is about to commit to the same index, then propose an order" |
+| See what a peer already discussed      | "what is that session working on and what did it conclude?"                                 |
+| Hand a review to a fresh conversation  | "open a session for this review and send it the scope"                                      |
 
 ## Compatibility
 
@@ -79,11 +76,11 @@ Fleet needs a profile that provides `sessionController` and `workspaceRegistry`,
 
 ## Configuration
 
-| Key                   | Default | Use it to                                                                          |
-| --------------------- | ------- | ---------------------------------------------------------------------------------- |
-| `allowCrossWorkspace` | `false` | Message a session recorded under a different working directory.                    |
-| `includeSubagents`    | `false` | Show subagent sessions in list, inspect, inbox and search. Delivery stays refused. |
-| `maxListRows`         | `50`    | Cap one page of any Fleet listing or search.                                       |
+| Key                   | Default | Use it to                                                                   |
+| --------------------- | ------- | --------------------------------------------------------------------------- |
+| `allowCrossWorkspace` | `false` | Message a session recorded under a different working directory.             |
+| `includeSubagents`    | `false` | Show subagent sessions in list, inspect and search. Delivery stays refused. |
+| `maxListRows`         | `50`    | Cap one page of any Fleet listing or search.                                |
 
 Everything else is a fixed internal bound, not a knob.
 

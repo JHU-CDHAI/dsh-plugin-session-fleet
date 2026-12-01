@@ -1,125 +1,62 @@
-/** Native session inspection and the follow-up calls exposed to an Agent. */
+/** Conversation-only session inspection over the Host's authorized event log. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { textPreview } from './text.ts'
-import { peerMessageBody } from './coordination.ts'
-import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type { InferValue } from '@deepseek-ai/dsh-tools'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
-import { TRANSCRIPT_EVENT_TYPES, type TranscriptStore } from './transcript.ts'
+import type { InferValue } from '@deepseek-ai/dsh-tools'
+import { peerMessageBody, peerMessageSummary } from './coordination.ts'
 import { literalQuery } from './discovery.ts'
-import { CALL_ROW_SCHEMA, toolCallPage } from './calls.ts'
-import { SessionQueryError, buildSessionEventSearchDocuments, compileSessionTextFilter, filterSessionEventDocuments } from '@deepseek-ai/dsh-session-query'
+import { textPreview } from './text.ts'
 
-const INSPECT_MESSAGE_SCHEMA = {
+const MESSAGE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     seq: { type: 'integer', required: true },
-    messageId: { type: 'string', required: true },
+    role: { type: 'string', required: true, enum: ['user', 'peer', 'assistant'] },
     senderSessionId: { type: 'string' },
-    role: { type: 'string', required: true, enum: ['user', 'assistant'] },
-    source: { type: 'string', required: true },
+    time: { type: 'string', required: true },
     text: { type: 'string', required: true },
     truncated: { type: 'boolean' },
     fullLength: { type: 'integer' }
   }
 } as const
 
-const INSPECT_VALUE_SCHEMA = {
+const PENDING_ITEM_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    messageId: { type: 'string', required: true },
+    senderSessionId: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    task: { type: 'string' },
+    summary: { type: 'string', required: true }
+  }
+} as const
+
+const OVERVIEW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     sessionId: { type: 'string', required: true },
-    createdAt: { type: 'string', required: true },
-    updatedAt: { type: 'string', required: true },
-    running: { type: 'boolean', required: true },
-    agentAvailable: { type: 'boolean', required: true },
+    title: { type: 'string' },
     cwd: { type: 'string' },
-    parentSessionId: { type: 'string' },
-    origin: { type: 'string', enum: ['subagent'] },
-    agentPreset: { type: 'string' },
-    eventCount: { type: 'integer', required: true },
-    counts: {
-      type: 'object',
-      required: true,
-      additionalProperties: false,
-      properties: {
-        user: { type: 'integer', required: true },
-        assistant: { type: 'integer', required: true },
-        toolCalls: { type: 'integer', required: true }
-      }
-    },
-    recentPrompts: { type: 'array', required: true, items: INSPECT_MESSAGE_SCHEMA },
-    lastAssistant: INSPECT_MESSAGE_SCHEMA,
-    asOfSeq: { type: 'integer', required: true },
-    includedEventTypes: { type: 'array', required: true, items: { type: 'string' } },
-    omittedEventTypes: { type: 'array', required: true, items: { type: 'string' } },
-    transcriptPath: { type: 'string' },
-    transcriptLines: { type: 'integer' },
-    transcriptBytes: { type: 'integer' },
-    transcriptTruncated: { type: 'boolean' },
-    transcriptExpiresAt: { type: 'string' }
+    running: { type: 'boolean', required: true },
+    updatedAt: { type: 'string', required: true },
+    logPath: { type: 'string', description: 'Raw session log path on disk when available, for deep debugging.' },
+    messageCount: { type: 'integer', required: true },
+    firstPrompt: MESSAGE_SCHEMA,
+    recentMessages: { type: 'array', required: true, items: MESSAGE_SCHEMA },
+    pendingInbox: { type: 'array', items: PENDING_ITEM_SCHEMA }
   }
 } as const
 
-const ACTION_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    tool: { type: 'string', required: true, const: 'inspect_session' },
-    arguments: {
-      type: 'object',
-      required: true,
-      additionalProperties: false,
-      properties: {
-        session_id: { type: 'string', required: true },
-        mode: { type: 'string', required: true, enum: ['search', 'read', 'calls'] },
-        from_seq: { type: 'integer' },
-        until_seq: { type: 'integer' },
-        errors_only: { type: 'boolean' },
-        limit: { type: 'integer' },
-        seq: { type: 'integer' },
-        before: { type: 'integer' },
-        after: { type: 'integer' }
-      }
-    },
-    requiredArguments: { type: 'array', required: true, items: { type: 'string', enum: ['query'] } }
-  }
-} as const
-const DETAIL_ACCESS_SCHEMA = {
-  type: 'object',
-  required: true,
-  additionalProperties: false,
-  properties: { search: { ...ACTION_SCHEMA, required: true }, calls: { ...ACTION_SCHEMA, required: true }, read: ACTION_SCHEMA }
-} as const
-const OUTLINE_SCHEMA = {
-  ...INSPECT_VALUE_SCHEMA,
-  properties: {
-    ...INSPECT_VALUE_SCHEMA.properties,
-    mode: { type: 'string', required: true, const: 'outline' },
-    source: {
-      type: 'object',
-      required: true,
-      additionalProperties: false,
-      properties: {
-        status: { type: 'string', required: true, enum: ['located', 'unavailable', 'error'] },
-        location: { type: 'object', additionalProperties: false, properties: { kind: { type: 'string', required: true }, path: { type: 'string', required: true } } },
-        revision: { type: 'string' },
-        reason: { type: 'string' }
-      }
-    },
-    detailAccess: DETAIL_ACCESS_SCHEMA
-  }
-} as const
 const SEARCH_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    mode: { type: 'string', required: true, const: 'search' },
-    searchMode: { type: 'string', enum: ['literal'] },
     sessionId: { type: 'string', required: true },
-    results: {
+    matches: {
       type: 'array',
       required: true,
       items: {
@@ -127,410 +64,286 @@ const SEARCH_SCHEMA = {
         additionalProperties: false,
         properties: {
           seq: { type: 'integer', required: true },
-          type: { type: 'string', required: true },
+          role: { type: 'string', required: true, enum: ['user', 'peer', 'assistant'] },
+          senderSessionId: { type: 'string' },
           time: { type: 'string', required: true },
-          surface: { type: 'string', required: true },
           snippet: { type: 'string', required: true }
         }
       }
     },
-    hasMore: { type: 'boolean', required: true },
-    guidance: { type: 'string' },
-    detailAccess: DETAIL_ACCESS_SCHEMA
+    totalMatches: { type: 'integer', required: true }
   }
 } as const
-const CONTEXT_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    seq: { type: 'integer', required: true },
-    type: { type: 'string', required: true },
-    time: { type: 'string', required: true },
-    messageId: { type: 'string' },
-    senderSessionId: { type: 'string' },
-    role: { type: 'string' },
-    source: { type: 'string' },
-    text: { type: 'string' },
-    truncated: { type: 'boolean' },
-    fullLength: { type: 'integer' }
-  }
-} as const
+
 const READ_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    mode: { type: 'string', required: true, const: 'read' },
     sessionId: { type: 'string', required: true },
-    event: { type: 'json', required: true },
-    text: {
-      type: 'string',
-      required: true,
-      description: 'Readable text or tool arguments/results, up to 8000 UTF-16 units. Nontext events return an empty string; event retains the complete original.'
-    },
-    truncated: { type: 'boolean' },
-    fullLength: { type: 'integer' },
-    context: { type: 'array', required: true, items: CONTEXT_SCHEMA },
-    startSeq: { type: 'integer', required: true },
-    endSeq: { type: 'integer', required: true },
-    detailAccess: DETAIL_ACCESS_SCHEMA
-  }
-} as const
-const CALLS_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    mode: { type: 'string', required: true, const: 'calls' },
-    sessionId: { type: 'string', required: true },
-    asOfSeq: { type: 'integer', required: true },
-    counts: {
-      type: 'object',
-      required: true,
-      additionalProperties: false,
-      properties: {
-        outer: { type: 'integer', required: true },
-        nested: { type: 'integer', required: true },
-        failed: { type: 'integer', required: true },
-        pending: { type: 'integer', required: true }
-      }
-    },
-    total: { type: 'integer', required: true },
-    calls: { type: 'array', required: true, items: CALL_ROW_SCHEMA },
-    hasMore: { type: 'boolean', required: true },
-    next: ACTION_SCHEMA,
-    detailAccess: DETAIL_ACCESS_SCHEMA
+    message: { ...MESSAGE_SCHEMA, required: true },
+    context: { type: 'array', required: true, items: MESSAGE_SCHEMA }
   }
 } as const
 
-/** Discriminated results retain the existing outline fields. */
-export const INSPECT_OUTPUT_SCHEMA = { oneOf: [OUTLINE_SCHEMA, SEARCH_SCHEMA, READ_SCHEMA, CALLS_SCHEMA] } as const
+/** Discriminated conversation-only output for overview, message search, and single-message read. */
+export const INSPECT_OUTPUT_SCHEMA = { oneOf: [OVERVIEW_SCHEMA, SEARCH_SCHEMA, READ_SCHEMA] } as const
 
-/** Flat arguments keep native lookup selectors explicit to the model. */
+/** Flat arguments for inspecting a session's conversation. */
 export interface InspectArgs {
   session_id: string
-  mode?: 'outline' | 'search' | 'read' | 'calls'
-  transcript?: boolean
-  query?: string
   limit?: number
+  query?: string
   seq?: number
   before?: number
   after?: number
-  from_seq?: number
-  until_seq?: number
-  errors_only?: boolean
 }
+
 interface InspectionConfig {
   includeSubagents: boolean
   maxListRows: number
 }
-const CONTEXT_MAX = 10
 
-/** Model-facing selectors and per-mode parameter rules. */
+interface RawMessage {
+  seq: number
+  role: 'user' | 'peer' | 'assistant'
+  senderSessionId?: string
+  time: string
+  content: readonly ContentBlock[]
+  fullText: string
+}
+
+const CONTEXT_MAX = 10
+const FIRST_PROMPT_CLIP = 500
+const MESSAGE_CLIP = 600
+const LAST_REPLY_CLIP = 1200
+const READ_TEXT_CLIP = 8000
+const PENDING_CLIP = 400
+const SNIPPET_CLIP = 240
+
+/** Model-facing parameter schema for inspect_session. */
 export function inspectParameters(maxRows: number) {
   return {
     session_id: { type: 'string', required: true, description: 'Session id from list_sessions or search_sessions.' },
-    mode: {
-      type: 'string',
-      enum: ['outline', 'search', 'read', 'calls'],
-      description: 'Defaults to outline. Use calls for tool inputs, results and failures, search to find events, or read for readable text and the complete original event.'
-    },
-    transcript: { type: 'boolean', description: 'Only for outline: generate a bounded private text projection for grep. Defaults to false.' },
-    query: { type: 'string', description: 'Required for search: word or phrase, 1–500 UTF-16 code units. Uses native literal matching when the full-text index is disabled.' },
     limit: {
       type: 'integer',
-      description:
-        'Only for search or calls: maximum rows, 1 through ' +
-        maxRows +
-        '. Defaults to the smaller of 20 and that maximum. Follow next for calls; narrow search queries when hasMore is true.'
+      description: `Maximum recent messages or search matches, 1 through ${maxRows}. Defaults to 6 for overview and 10 for query search.`
     },
-    from_seq: { type: 'integer', description: 'Only for calls: inclusive starting call-event sequence. Defaults to 0; follow next for continuation.' },
-    until_seq: { type: 'integer', description: 'Only for calls: inclusive capture boundary. Defaults to the observed end; next preserves it across pages.' },
-    errors_only: { type: 'boolean', description: 'Only for calls: return failed outer and nested calls. Defaults to false. Counts always cover the captured prefix.' },
-    seq: { type: 'integer', description: 'Required for read: nonnegative event sequence from a search hit, call row, or outline.' },
-    before: { type: 'integer', description: 'Only for read: preceding event summaries, 0–10. Defaults to 2.' },
-    after: { type: 'integer', description: 'Only for read: following event summaries, 0–10. Defaults to 2.' }
+    query: {
+      type: 'string',
+      description: 'Search conversation messages (user, peer, assistant) in this session by literal substring, 1–500 characters.'
+    },
+    seq: {
+      type: 'integer',
+      description: 'Read one conversation message in full (up to 8,000 characters) by seq, with neighboring conversation messages.'
+    },
+    before: { type: 'integer', description: 'With seq: preceding conversation messages to include, 0–10. Defaults to 1.' },
+    after: { type: 'integer', description: 'With seq: following conversation messages to include, 0–10. Defaults to 1.' }
   } as const
 }
 
-// shortcut: fixed display bounds; promote to Config when deployments tune them.
-const PROMPT_CLIP = 200
-const REPLY_CLIP = 300
-const RECENT_PROMPTS = 3
-const READ_TEXT_CLIP = 8000
-
-/** Select readable event content without replay streams, reasoning, or attachment payloads. */
-function readText(event: SessionEvent) {
-  switch (event.type) {
-    case 'user/message':
-    case 'tool/ptc-dispatch':
-      return textPreview(event.data.content, READ_TEXT_CLIP, '\n')
-    case 'assistant/message':
-    case 'tool/result':
-      return textPreview(event.data.message.content, READ_TEXT_CLIP, '\n')
-    case 'tool/call':
-      return textPreview([{ type: 'text', text: event.data.arguments }], READ_TEXT_CLIP)
-    case 'tool/ptc-dispatch-start':
-      return textPreview([{ type: 'text', text: JSON.stringify(event.data.arguments) }], READ_TEXT_CLIP)
-    default:
-      return { text: '' }
+function joinText(content: readonly ContentBlock[]): string {
+  const parts: string[] = []
+  for (const block of content) {
+    if (block.type === 'text') parts.push(block.text)
   }
+  return parts.join('\n')
 }
 
-/** Keep the literal match visible even in long commands and tool results. */
-function literalSnippet(text: string, pattern: RegExp): string {
-  let start = Math.max(0, (pattern.exec(text)?.index ?? 0) - 80)
-  const first = text.charCodeAt(start)
-  if (first >= 0xdc00 && first <= 0xdfff) start++
-  return textPreview([{ type: 'text', text: (start === 0 ? '' : '…') + text.slice(start, start + 241) }], 240).text
-}
-
-/** One message row for the inspect view, or undefined for events that are not messages. */
-function messageRow(event: SessionEvent, max: number): InferValue<typeof INSPECT_MESSAGE_SCHEMA> | undefined {
-  if (event.type === 'user/message') {
-    const content = event.data.source.kind === 'session-fleet' ? peerMessageBody(event.data) : event.data.content
-    return {
-      seq: event.seq,
-      messageId: event.data.id,
-      ...(event.data.source.kind === 'session-fleet' ? { senderSessionId: event.data.source.senderSessionId } : {}),
-      role: 'user',
-      source: event.data.source.kind,
-      ...textPreview(content, max)
+function extractMessages(events: readonly SessionEvent[]): RawMessage[] {
+  const messages: RawMessage[] = []
+  for (const event of events) {
+    if (event.type === 'user/message') {
+      const source = event.data.source
+      if (source.kind !== 'user' && source.kind !== 'session-fleet') continue
+      const isPeer = source.kind === 'session-fleet'
+      const content = isPeer ? peerMessageBody(event.data) : event.data.content
+      const fullText = joinText(content)
+      if (!/\S/.test(fullText)) continue
+      messages.push({
+        seq: event.seq,
+        role: isPeer ? 'peer' : 'user',
+        ...(source.kind === 'session-fleet' ? { senderSessionId: source.senderSessionId } : {}),
+        time: new Date(event.time).toISOString(),
+        content,
+        fullText
+      })
+    } else if (event.type === 'assistant/message') {
+      const content = event.data.message.content
+      const fullText = joinText(content)
+      if (!/\S/.test(fullText)) continue
+      messages.push({
+        seq: event.seq,
+        role: 'assistant',
+        time: new Date(event.time).toISOString(),
+        content,
+        fullText
+      })
     }
   }
-  if (event.type === 'assistant/message') {
-    return { seq: event.seq, messageId: event.data.message.id, role: 'assistant', source: 'model', ...textPreview(event.data.message.content, max) }
+  return messages
+}
+
+function formatMessage(message: RawMessage, max: number): InferValue<typeof MESSAGE_SCHEMA> {
+  return {
+    seq: message.seq,
+    role: message.role,
+    ...(message.senderSessionId === undefined ? {} : { senderSessionId: message.senderSessionId }),
+    time: message.time,
+    ...textPreview(message.content, max, '\n')
+  }
+}
+
+function literalSnippet(text: string, needleLower: string): string {
+  const index = text.toLowerCase().indexOf(needleLower)
+  let start = Math.max(0, (index < 0 ? 0 : index) - 80)
+  const first = text.charCodeAt(start)
+  if (first >= 0xdc00 && first <= 0xdfff) start++
+  return textPreview([{ type: 'text', text: (start === 0 ? '' : '…') + text.slice(start, start + SNIPPET_CLIP + 1) }], SNIPPET_CLIP).text
+}
+
+async function logPathOf(ctx: Context, sessionId: SessionId, signal: AbortSignal): Promise<string | undefined> {
+  const persistence = ctx.get('sessionPersistence')
+  if (persistence === undefined) return undefined
+  try {
+    const snapshot: (SessionPersistenceSnapshot & { location?: { kind: string; path: string } }) | undefined = await persistence.stat(sessionId, { signal })
+    return snapshot?.location?.path
+  } catch {
+    signal.throwIfAborted()
+    return undefined
+  }
+}
+
+async function pendingInboxOf(ctx: Context, sessionId: SessionId, signal: AbortSignal): Promise<InferValue<typeof PENDING_ITEM_SCHEMA>[] | undefined> {
+  if (typeof ctx.sessionController.projections !== 'function') return undefined
+  let view
+  try {
+    view = await ctx.sessionController.projections({ sessionId }, signal)
+  } catch {
+    signal.throwIfAborted()
+    return undefined
+  }
+  signal.throwIfAborted()
+  if (!view || view.kind !== 'sequenced') return undefined
+  const raw = view.values.inbox
+  if (!raw || typeof raw !== 'object') return undefined
+  const inbox = raw as { 'next-step'?: unknown; 'next-turn'?: unknown }
+  const queued = [
+    ...(Array.isArray(inbox['next-step']) ? (inbox['next-step'] as UserMessage[]) : []),
+    ...(Array.isArray(inbox['next-turn']) ? (inbox['next-turn'] as UserMessage[]) : [])
+  ]
+  const items = queued
+    .filter((message): message is UserMessage & { source: Extract<UserMessage['source'], { kind: 'session-fleet' }> } => message?.source?.kind === 'session-fleet')
+    .map(message => {
+      const coordination = message.source.coordination
+      return {
+        messageId: message.id,
+        senderSessionId: message.source.senderSessionId,
+        kind: coordination?.kind ?? 'message',
+        ...(coordination?.task === undefined ? {} : { task: coordination.task }),
+        summary: peerMessageSummary(message, PENDING_CLIP).text
+      }
+    })
+  return items.length === 0 ? undefined : items
+}
+
+function validate(args: InspectArgs, maxRows: number): void {
+  if (args.query !== undefined && args.seq !== undefined) throw new Error('query and seq cannot be used together')
+  if (args.seq !== undefined) {
+    if (args.limit !== undefined) throw new Error('limit is not valid with seq')
+    if (!Number.isSafeInteger(args.seq) || args.seq < 0) throw new Error('seq must be a nonnegative safe integer')
+    for (const key of ['before', 'after'] as const) {
+      if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0 || args[key] > CONTEXT_MAX))
+        throw new Error(key + ' must be an integer from 0 through ' + CONTEXT_MAX)
+    }
+    return
+  }
+  if (args.before !== undefined || args.after !== undefined) throw new Error('before and after are only valid with seq')
+  if (args.query !== undefined) literalQuery(args.query)
+  if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > maxRows))
+    throw new Error('limit must be an integer from 1 through ' + maxRows)
+}
+
+function assertHeader(actualId: string, origin: string | undefined, requested: string, includeSubagents: boolean): void {
+  if (actualId !== requested) throw new Error('Session lookup returned a different session')
+  if (origin === 'subagent' && !includeSubagents) throw new Error('Subagent sessions are hidden by default')
+}
+
+function titleFrom(rowTitle: unknown, events: readonly SessionEvent[]): string | undefined {
+  if (typeof rowTitle === 'string' && rowTitle.trim().length > 0) return rowTitle.trim()
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event?.type === 'session/title') {
+      const data = event.data as { title?: unknown }
+      if (typeof data?.title === 'string' && data.title.trim().length > 0) return data.title.trim()
+    }
   }
   return undefined
 }
 
-function detailAccess(sessionId: string, seq?: number): InferValue<typeof DETAIL_ACCESS_SCHEMA> {
-  return {
-    search: { tool: 'inspect_session', arguments: { session_id: sessionId, mode: 'search' }, requiredArguments: ['query'] },
-    calls: { tool: 'inspect_session', arguments: { session_id: sessionId, mode: 'calls' }, requiredArguments: [] },
-    ...(seq === undefined
-      ? {}
-      : { read: { tool: 'inspect_session' as const, arguments: { session_id: sessionId, mode: 'read' as const, seq, before: 2, after: 2 }, requiredArguments: [] } })
-  }
-}
-
-function assertHeader(id: string, origin: string | undefined, requested: string, includeSubagents: boolean): void {
-  if (id !== requested) throw new Error('Native session reader returned a different session')
-  if (!includeSubagents && origin === 'subagent') throw new Error('Subagent sessions are hidden by default')
-}
-
-function contextSummary(event: SessionEvent): InferValue<typeof CONTEXT_SCHEMA> {
-  const base = { seq: event.seq, type: event.type, time: new Date(event.time).toISOString() }
-  const message = messageRow(event, REPLY_CLIP)
-  if (message !== undefined) return { ...base, ...message }
-  if (event.type === 'tool/call') return { ...base, role: 'tool', source: event.data.name, ...textPreview([{ type: 'text', text: event.data.arguments }], REPLY_CLIP) }
-  return base
-}
-
-async function sourceInfo(
-  ctx: Context,
-  sessionId: Parameters<Context['sessionQuery']['readSession']>[0],
-  signal: AbortSignal
-): Promise<InferValue<typeof OUTLINE_SCHEMA.properties.source>> {
-  const persistence = ctx.get('sessionPersistence')
-  if (persistence === undefined) return { status: 'unavailable', reason: 'No session persistence service is mounted. Use the session-id detail calls.' }
-  try {
-    // Physical location is optional across the supported Host versions.
-    const snapshot: (SessionPersistenceSnapshot & { location?: { kind: string; path: string } }) | undefined = await persistence.stat(sessionId, { signal })
-    if (snapshot === undefined) return { status: 'unavailable', reason: 'No stored snapshot is available. Use the session-id detail calls.' }
-    return {
-      status: snapshot.location === undefined ? 'unavailable' : 'located',
-      revision: snapshot.revision,
-      ...(snapshot.location === undefined
-        ? { reason: 'The backend does not expose a physical location. Use the session-id detail calls.' }
-        : { location: { kind: snapshot.location.kind, path: snapshot.location.path } })
-    }
-  } catch (error) {
-    signal.throwIfAborted()
-    return { status: 'error', reason: String(error) }
-  }
-}
-
-function validate(args: InspectArgs, maxRows: number): void {
-  const mode = args.mode ?? 'outline'
-  const allowed: readonly string[] = {
-    outline: ['transcript'],
-    search: ['query', 'limit'],
-    read: ['seq', 'before', 'after'],
-    calls: ['limit', 'from_seq', 'until_seq', 'errors_only']
-  }[mode]
-  for (const key of ['transcript', 'query', 'limit', 'seq', 'before', 'after', 'from_seq', 'until_seq', 'errors_only'] as const) {
-    if (args[key] !== undefined && !allowed.includes(key)) throw new Error(key + ' is not valid in ' + mode + ' mode')
-  }
-  if (mode === 'search') literalQuery(args.query ?? '')
-  if (mode === 'calls') {
-    for (const key of ['from_seq', 'until_seq'] as const)
-      if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0)) throw new Error(key + ' must be a nonnegative safe integer')
-    if (args.from_seq !== undefined && args.until_seq !== undefined && args.from_seq > args.until_seq) throw new Error('from_seq must not exceed until_seq')
-  }
-  if (mode === 'search' || mode === 'calls') {
-    if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > maxRows))
-      throw new Error('limit must be an integer from 1 through ' + maxRows)
-  }
-  if (mode === 'read') {
-    if (args.seq === undefined || !Number.isSafeInteger(args.seq) || args.seq < 0) throw new Error('seq must be a nonnegative safe integer')
-    for (const key of ['before', 'after'] as const)
-      if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0 || args[key] > CONTEXT_MAX))
-        throw new Error(key + ' must be an integer from 0 through ' + CONTEXT_MAX)
-  }
-}
-
-/** Read through the Host's authorized inventory and native logical-session reader. */
-export async function inspectSession(
-  ctx: Context,
-  caller: Agent,
-  config: InspectionConfig,
-  transcripts: TranscriptStore,
-  args: InspectArgs,
-  signal: AbortSignal
-): Promise<InferValue<typeof INSPECT_OUTPUT_SCHEMA>> {
+/** Read a session's conversation overview, message search, or single message without starting it. */
+export async function inspectSession(ctx: Context, config: InspectionConfig, args: InspectArgs, signal: AbortSignal): Promise<InferValue<typeof INSPECT_OUTPUT_SCHEMA>> {
   validate(args, config.maxListRows)
+  const listed = await ctx.sessionController.list({}, signal)
   signal.throwIfAborted()
-  const row = (await ctx.sessionController.list({}, signal)).items.find(item => item.sessionId === args.session_id)
+  const row = listed.items.find(item => item.sessionId === args.session_id)
   if (row === undefined) throw new Error('Session is not accessible through the Host')
-  assertHeader(row.sessionId, row.origin, args.session_id, config.includeSubagents)
+  if (row.origin === 'subagent' && !config.includeSubagents) throw new Error('Subagent sessions are hidden by default')
   const sessionId = row.sessionId
-  const mode = args.mode ?? 'outline'
-  if (mode === 'search') {
-    const filters: import('@deepseek-ai/dsh-session-query').SessionEventMetadataFilter[] = []
-    if (sessionId === caller.id) {
-      const boundary = caller.session.snapshotEvents().findLast(event => event.type === 'step/start' || event.type === 'step/end')
-      if (boundary?.type === 'step/start') {
-        if (boundary.seq === 0) return { mode, sessionId, results: [], hasMore: false, detailAccess: detailAccess(sessionId) }
-        filters.push({ kind: 'seq', to: boundary.seq - 1 })
-      }
-    }
-    const query = literalQuery(args.query!)
-    const limit = args.limit ?? Math.min(20, config.maxListRows)
-    let page: Awaited<ReturnType<Context['sessionQuery']['searchEvents']>>
-    let searchMode: 'literal' | undefined
-    let hasMore: boolean
-    try {
-      page = await ctx.sessionQuery.searchEvents({ sessionId, query, limit, ...(filters.length === 0 ? {} : { filters }) }, { signal })
-      hasMore = page.nextCursor !== undefined
-    } catch (error) {
-      signal.throwIfAborted()
-      if (!(error instanceof SessionQueryError) || error.code !== 'SESSION_QUERY_SEARCH_DISABLED') throw error
-      const snapshot = await ctx.sessionQuery.readSession(sessionId)
-      signal.throwIfAborted()
-      assertHeader(snapshot.session.id, snapshot.session.origin, args.session_id, config.includeSubagents)
-      const documents = filterSessionEventDocuments(buildSessionEventSearchDocuments(sessionId, snapshot.events), [...filters, { kind: 'text', text: query }])
-      const pattern = compileSessionTextFilter(query)
-      page = { session: snapshot.session, items: documents.slice(0, limit).map(hit => ({ ...hit, snippet: literalSnippet(hit.text, pattern) })) }
-      hasMore = documents.length > limit
-      searchMode = 'literal'
-    }
-    signal.throwIfAborted()
-    assertHeader(page.session.id, page.session.origin, args.session_id, config.includeSubagents)
-    return {
-      mode,
-      sessionId,
-      ...(searchMode === undefined ? {} : { searchMode }),
-      results: page.items.map(hit => {
-        if (hit.sessionId !== sessionId) throw new Error('Native event search returned a different session')
-        return { seq: hit.seq, type: hit.type, time: new Date(hit.time).toISOString(), surface: hit.surface, snippet: textPreview([{ type: 'text', text: hit.snippet }], 240).text }
-      }),
-      hasMore,
-      ...(hasMore ? { guidance: 'More matches exist; narrow the query rather than paging a changing log.' } : {}),
-      detailAccess: detailAccess(sessionId, page.items[0]?.seq)
-    }
-  }
-  if (mode === 'read') {
-    const window = await ctx.sessionQuery.readEvent({ sessionId, seq: SessionSeq(args.seq!), before: args.before ?? 2, after: args.after ?? 2 }, signal)
-    assertHeader(window.session.id, window.session.origin, args.session_id, config.includeSubagents)
-    // The native append/read boundary guarantees lossless JSON; its event interfaces lack a JSON index signature.
-    const event = window.target as unknown as InferValue<typeof READ_SCHEMA.properties.event>
-    return {
-      mode,
-      sessionId,
-      event,
-      ...readText(window.target),
-      context: window.events.filter(item => item.seq !== window.target.seq).map(contextSummary),
-      startSeq: window.startSeq,
-      endSeq: window.endSeq,
-      detailAccess: detailAccess(sessionId, window.target.seq)
-    }
-  }
   const snapshot = await ctx.sessionQuery.readSession(sessionId)
   signal.throwIfAborted()
   const { session: meta, events } = snapshot
   assertHeader(meta.id, meta.origin, args.session_id, config.includeSubagents)
-  if (mode === 'calls') {
-    const limit = args.limit ?? Math.min(20, config.maxListRows)
-    const page = toolCallPage(events, { ...args, limit, excludeActiveStep: sessionId === caller.id })
+  const messages = extractMessages(events)
+
+  if (args.seq !== undefined) {
+    const index = messages.findIndex(item => item.seq === args.seq)
+    if (index < 0) throw new Error(`No conversation message at seq ${args.seq}. Omit seq for an overview or use query to search messages, or read logPath for raw events.`)
+    const before = args.before ?? 1
+    const after = args.after ?? 1
+    const neighbors = [...messages.slice(Math.max(0, index - before), index), ...messages.slice(index + 1, index + 1 + after)]
     return {
-      mode,
-      sessionId,
-      asOfSeq: page.asOfSeq,
-      counts: page.counts,
-      total: page.total,
-      calls: page.calls,
-      hasMore: page.hasMore,
-      ...(page.nextSeq === undefined
-        ? {}
-        : {
-            next: {
-              tool: 'inspect_session' as const,
-              arguments: {
-                session_id: sessionId,
-                mode: 'calls' as const,
-                from_seq: page.nextSeq,
-                until_seq: page.asOfSeq,
-                limit,
-                ...(args.errors_only === undefined ? {} : { errors_only: args.errors_only })
-              },
-              requiredArguments: []
-            }
-          }),
-      detailAccess: detailAccess(sessionId, page.calls[0]?.resultSeq ?? page.calls[0]?.seq)
+      sessionId: meta.id,
+      message: formatMessage(messages[index]!, READ_TEXT_CLIP),
+      context: neighbors.map(item => formatMessage(item, MESSAGE_CLIP))
     }
   }
-  const counts = { user: 0, assistant: 0, toolCalls: 0 }
-  const promptEvents: SessionEvent[] = []
-  let assistantEvent: SessionEvent | undefined
-  const omitted = new Set<string>()
-  for (const event of events) {
-    if (event.type === 'user/message') {
-      counts.user++
-      if (event.data.source.kind === 'user' || event.data.source.kind === 'session-fleet') {
-        promptEvents.push(event)
-        if (promptEvents.length > RECENT_PROMPTS) promptEvents.shift()
-      }
-    } else if (event.type === 'assistant/message') {
-      counts.assistant++
-      if (event.data.message.content.some(block => block.type === 'text' && /\S/.test(block.text))) assistantEvent = event
-    } else if (event.type === 'tool/call') counts.toolCalls++
-    if (!TRANSCRIPT_EVENT_TYPES.some(type => type === event.type)) omitted.add(event.type)
+
+  if (args.query !== undefined) {
+    const query = literalQuery(args.query)
+    const needleLower = query.toLowerCase()
+    const limit = args.limit ?? Math.min(10, config.maxListRows)
+    const matched = messages.filter(item => item.fullText.toLowerCase().includes(needleLower))
+    return {
+      sessionId: meta.id,
+      matches: matched.slice(0, limit).map(item => ({
+        seq: item.seq,
+        role: item.role,
+        ...(item.senderSessionId === undefined ? {} : { senderSessionId: item.senderSessionId }),
+        time: item.time,
+        snippet: literalSnippet(item.fullText, needleLower)
+      })),
+      totalMatches: matched.length
+    }
   }
-  const prompts = promptEvents.flatMap(event => {
-    const value = messageRow(event, PROMPT_CLIP)
-    return value === undefined ? [] : [value]
-  })
-  const lastAssistant = assistantEvent === undefined ? undefined : messageRow(assistantEvent, REPLY_CLIP)
-  const source = await sourceInfo(ctx, sessionId, signal)
-  const transcript = args.transcript === true ? await transcripts.export(events, signal) : undefined
+
+  const limit = args.limit ?? Math.min(6, config.maxListRows)
+  const recentSlice = messages.slice(-limit)
+  const recentMessages = recentSlice.map((item, idx) => formatMessage(item, idx === recentSlice.length - 1 && item.role === 'assistant' ? LAST_REPLY_CLIP : MESSAGE_CLIP))
+  const firstPromptRaw = messages.find(item => item.role === 'user' || item.role === 'peer')
+  const firstPrompt = firstPromptRaw !== undefined && !recentSlice.some(item => item.seq === firstPromptRaw.seq) ? formatMessage(firstPromptRaw, FIRST_PROMPT_CLIP) : undefined
+  const title = titleFrom(row.projections?.values.title, events)
+  const [logPath, pendingInbox] = await Promise.all([logPathOf(ctx, sessionId, signal), pendingInboxOf(ctx, sessionId, signal)])
+
   return {
-    mode,
     sessionId: meta.id,
-    createdAt: new Date(meta.createdAt).toISOString(),
-    updatedAt: new Date(events.at(-1)?.time ?? meta.createdAt).toISOString(),
-    running: row.running,
-    agentAvailable: row.agentAvailable,
-    eventCount: events.length,
-    counts,
-    recentPrompts: prompts,
-    ...(lastAssistant === undefined ? {} : { lastAssistant }),
-    asOfSeq: events.at(-1)?.seq ?? -1,
-    includedEventTypes: [...TRANSCRIPT_EVENT_TYPES],
-    omittedEventTypes: [...omitted],
-    ...transcript,
+    ...(title === undefined ? {} : { title }),
     ...(meta.cwd === undefined ? {} : { cwd: meta.cwd }),
-    ...(meta.parentSession === undefined ? {} : { parentSessionId: meta.parentSession }),
-    ...(meta.origin === undefined ? {} : { origin: meta.origin }),
-    source,
-    detailAccess: detailAccess(sessionId, lastAssistant?.seq ?? prompts.at(-1)?.seq ?? events.at(-1)?.seq)
+    running: row.running,
+    updatedAt: new Date(events.at(-1)?.time ?? meta.createdAt).toISOString(),
+    ...(logPath === undefined ? {} : { logPath }),
+    messageCount: messages.length,
+    ...(firstPrompt === undefined ? {} : { firstPrompt }),
+    recentMessages,
+    ...(pendingInbox === undefined ? {} : { pendingInbox })
   }
 }
